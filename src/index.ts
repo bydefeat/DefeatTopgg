@@ -45,7 +45,10 @@ const PER_MINUTE = 55
 const MAX_BODY = 65_536
 const AUTOPOST = 1_800_000
 const MIN_AUTOPOST = 60_000
+const SEEN_TTL = 600_000
+const MAX_SEEN = 10_000
 
+const own = (o: Record<string, Value>, k: string): Value => (Object.hasOwn(o, k) ? (o[k] ?? null) : null)
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)))
 const digest = (s: string) => createHash("sha256").update(s).digest()
 const same = (a: string, b: string) => timingSafeEqual(digest(a), digest(b))
@@ -69,6 +72,31 @@ const toQuery = (q: unknown): Record<string, string> => {
   if (typeof q === "string") return Object.fromEntries(new URLSearchParams(q))
   if (typeof q !== "object" || q === null) return {}
   return Object.fromEntries(Object.entries(q).map(([k, v]) => [k, String(v)]))
+}
+
+const readBody = async (req: Request): Promise<string | undefined> => {
+  if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) return undefined
+  if (!req.body) return ""
+  const reader = req.body.getReader()
+  const decoder = new TextDecoder()
+  let size = 0
+  let text = ""
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return text + decoder.decode()
+    size += value.byteLength
+    if (size > MAX_BODY) {
+      await reader.cancel().catch(() => {})
+      return undefined
+    }
+    text += decoder.decode(value, { stream: true })
+  }
+}
+
+const deliveryId = (body: unknown, signature: string): string => {
+  const b = body as { id?: unknown; data?: { id?: unknown } }
+  const id = b.data?.id ?? b.id
+  return typeof id === "string" || typeof id === "number" ? `id:${id}` : `sig:${signature}`
 }
 
 export const isWeekend = (date = new Date()): boolean => [5, 6, 0].includes(date.getUTCDay())
@@ -115,6 +143,7 @@ export class Topgg {
   private sent: number[] = []
   private blockedUntil = 0
   private readonly timers: ReturnType<typeof setTimeout>[] = []
+  private readonly seen = new Map<string, number>()
 
   constructor({ token = "", ...options }: TopggOptions) {
     const hook = options.webhook
@@ -294,6 +323,17 @@ export class Topgg {
     return same(headers.get("authorization") ?? "", secret)
   }
 
+  private fresh(id: string): boolean {
+    const now = Date.now()
+    for (const [k, until] of this.seen) {
+      if (until > now && this.seen.size < MAX_SEEN) break
+      this.seen.delete(k)
+    }
+    if (this.seen.has(id)) return false
+    this.seen.set(id, now + SEEN_TTL)
+    return true
+  }
+
   async receive(method: string, headers: Headers, raw: string): Promise<{ status: number; body: string }> {
     if (method !== "POST") return { status: 405, body: "Method not allowed" }
     const client = this.client
@@ -309,14 +349,22 @@ export class Topgg {
     const vote = parseVote(body)
     if (vote === "ignore") return { status: 200, body: "OK" }
     if (!vote) return { status: 400, body: "Not a vote" }
-    if (vote.type === "upvote") await this.store.set(VOTE + vote.user, Date.now())
+    const id = secret.startsWith("whs_") ? deliveryId(body, headers.get("x-topgg-signature") ?? "") : undefined
+    if (id !== undefined && !this.fresh(id)) return { status: 200, body: "OK" }
+    try {
+      if (vote.type === "upvote") await this.store.set(VOTE + vote.user, Date.now())
+    } catch (e) {
+      if (id !== undefined) this.seen.delete(id)
+      throw e
+    }
     this.checks.delete(vote.user)
     client.emit("vote", { event: { ...vote, user_id: vote.user } })
     return { status: 200, body: "OK" }
   }
 
   handle = async (req: Request): Promise<Response> => {
-    const r = await this.receive(req.method, req.headers, await req.text())
+    const raw = await readBody(req)
+    const r = raw === undefined ? { status: 413, body: "Too large" } : await this.receive(req.method, req.headers, raw)
     return new Response(r.body, { status: r.status, headers: { "Content-Type": "text/plain; charset=utf-8" } })
   }
 
@@ -375,7 +423,7 @@ const functions = (topgg: Topgg) => [
     args: [arg.string().optional()],
     run: async (_ctx, property) => {
       const bot = await topgg.bot("$topggBot")
-      return property ? (bot[property] ?? null) : bot
+      return property ? own(bot, property) : bot
     },
   }),
   defineFunction({
@@ -398,7 +446,7 @@ const functions = (topgg: Topgg) => [
     args: [arg.string().optional()],
     run: (ctx, property) => {
       const event = voteEvent(ctx, "$voteData")
-      return property ? (event[property] ?? null) : event
+      return property ? own(event, property) : event
     },
   }),
 ]

@@ -121,7 +121,7 @@ Arguments with `?` are optional. An empty `user` means the user of the command o
 
 `$authorID` is the voter. The event has no channel, so its output is not sent anywhere: use `$sendMessage` or `$sendDM`. A `test` vote runs the event but is not stored, so it does not count for `$hasVoted`.
 
-The webhook answers `200` once the vote is stored, so Top.gg does not send it again. It answers `401` to a wrong secret, `400` to a body that is not a vote and `413` to one over 64 KB.
+The webhook answers `200` once the vote is stored, so Top.gg does not send it again. It answers `401` to a wrong secret, `400` to a body that is not a vote and `413` to one over 64 KB. A signed v1 delivery runs once: a retry with the same vote ID, or a replay of the same signature, is answered `200` without running the event.
 
 ## Rate limits
 

@@ -186,6 +186,48 @@ describe("webhook", () => {
     expect(t.events).toHaveLength(1)
   })
 
+  test("v1 deliveries run once: a retry with the same vote ID or a replayed signature is a no-op", async () => {
+    const secret = "whs_abc"
+    const t = await setup({ webhook: { port: 0, authorization: secret } })
+    const sign = (time: number, raw: string) =>
+      `t=${time},v1=${createHmac("sha256", secret).update(`${time}.${raw}`).digest("hex")}`
+    const payload = (id?: string) =>
+      JSON.stringify({ type: "vote.create", data: { id, user: { platform_id: "77" }, project: { platform_id: BOT } } })
+    const now = Math.floor(Date.now() / 1000)
+    const withId = payload("v-1")
+    expect((await t.post(withId, { "x-topgg-signature": sign(now, withId) })).status).toBe(200)
+    expect((await t.post(withId, { "x-topgg-signature": sign(now + 1, withId) })).status).toBe(200)
+    const noId = payload()
+    expect((await t.post(noId, { "x-topgg-signature": sign(now, noId) })).status).toBe(200)
+    expect((await t.post(noId, { "x-topgg-signature": sign(now, noId) })).status).toBe(200)
+    await until(() => t.events.length === 2)
+    await Bun.sleep(20)
+    expect(t.events).toHaveLength(2)
+    expect((await t.post(noId, { "x-topgg-signature": sign(now + 2, noId) })).status).toBe(200)
+    expect((await t.post(payload("v-2"), { "x-topgg-signature": sign(now, payload("v-2")) })).status).toBe(200)
+    await until(() => t.events.length === 4)
+  })
+
+  test("handle refuses bodies over 64 KB, by Content-Length or while reading", async () => {
+    const t = await setup()
+    const big = JSON.stringify({ ...vote, pad: "x".repeat(70_000) })
+    const sized = new Request("https://bot.test/topgg", { method: "POST", headers: { authorization: AUTH }, body: big })
+    expect((await t.ext.handle(sized)).status).toBe(413)
+    const stream = new ReadableStream({
+      pull(c) {
+        c.enqueue(new TextEncoder().encode("x".repeat(16_384)))
+      },
+    })
+    const streamed = new Request("https://bot.test/topgg", {
+      method: "POST",
+      headers: { authorization: AUTH },
+      body: stream,
+      duplex: "half",
+    } as RequestInit)
+    expect((await t.ext.handle(streamed)).status).toBe(413)
+    expect(t.events).toEqual([])
+  })
+
   test("handle serves the same webhook as a Fetch handler", async () => {
     const t = await setup()
     const req = (auth: string) =>
@@ -240,7 +282,9 @@ describe("votes", () => {
 describe("stats", () => {
   test("$topggBot and $voteCount read the bot once a minute", async () => {
     const t = await setup({}, false)
-    expect(await t.exec("$topggBot[username] $voteCount $voteCount[true] $topggBot[nope]")).toBe("Defeat 120 7 ")
+    expect(await t.exec("$topggBot[username] $voteCount $voteCount[true] $topggBot[nope]$topggBot[constructor]")).toBe(
+      "Defeat 120 7 ",
+    )
     expect(t.fake.calls).toHaveLength(1)
     expect(t.fake.calls[0]?.path).toBe(`/bots/${BOT}`)
   })
